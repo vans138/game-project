@@ -30,10 +30,11 @@ HOMEWORK_EXTS = (
     ".py", ".cpp", ".c", ".h", ".hpp", ".cc", ".txt", ".md", ".json",
     ".js", ".ts", ".java", ".rs", ".go", ".sql", ".html", ".css", ".sh",
 )
-# 单文件最多喂这么多字符（防单文件爆上下文）
-PER_FILE_CHAR_LIMIT = 12_000
-# 作业总量上限（所有文件加起来），防整个盘喂爆
-TOTAL_HOMEWORK_CHAR_LIMIT = 60_000
+# 单文件上限：正常代码文件永远碰不到，只有极端巨型文件（比如 > 20 万字符的日志/产物）才截断，
+# 避免一次请求超上下文直接报错。等于"实际不截断"。
+PER_FILE_CHAR_LIMIT = 200_000
+# 作业总量上限：不设上限（None），全部喂进去。
+TOTAL_HOMEWORK_CHAR_LIMIT = None
 
 if not API_KEY:
     print("请先设置 DEEPSEEK_API_KEY")
@@ -109,8 +110,8 @@ def snapshot_homework():
             if len(body) > PER_FILE_CHAR_LIMIT:
                 body = body[:PER_FILE_CHAR_LIMIT] + "\n\n...（文件过长，已截断）"
                 truncated += 1
-            # 总量兜底：超了就只标注不喂
-            if total + len(body) > TOTAL_HOMEWORK_CHAR_LIMIT:
+            # 总量兜底：None = 不设上限，全喂
+            if TOTAL_HOMEWORK_CHAR_LIMIT is not None and total + len(body) > TOTAL_HOMEWORK_CHAR_LIMIT:
                 chunks.append(f"\n\n【作业 {rel}】（因总量超限省略）")
                 continue
             total += len(body)
