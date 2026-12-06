@@ -239,6 +239,20 @@ def new_history():
     return [{"role": "system", "content": build_system_prompt()}]
 
 
+def refresh_system(history):
+    """原地刷新 system prompt（重读进度 + 重扫作业），**保留对话历史**。
+
+    与 /reset 的区别：
+      - /reset：整份重开（history 换新，之前聊的全丢）
+      - /sync、/hw：只换 history[0] 这条 system，history[1:] 原样保留
+    """
+    if history and history[0].get("role") == "system":
+        history[0] = {"role": "system", "content": build_system_prompt()}
+    else:
+        history.insert(0, {"role": "system", "content": build_system_prompt()})
+    return history
+
+
 def ask(history, msg):
     history.append({"role": "user", "content": msg})
 
@@ -285,7 +299,7 @@ def main():
     history = new_history()
     print("=== C++ 教练（读作业 · 落盘进度）===")
     print(f"作业目录: {HOMEWORK_DIR}")
-    print("命令: /reset 重开 /progress 看进度 /hw 重新扫作业  exit 退出\n")
+    print("命令: /reset 重开(清历史) /hw 刷新作业(留历史) /sync 刷新作业+进度(留历史) /progress 看进度  exit 退出\n")
 
     while True:
         try:
@@ -302,8 +316,12 @@ def main():
             print(load_progress())
             continue
         if q == "/hw":
-            history = new_history()
-            print("  [已重扫作业目录]")
+            history = refresh_system(history)
+            print("  [已重扫作业目录，对话历史保留]")
+            continue
+        if q == "/sync":
+            history = refresh_system(history)
+            print("  [已同步：重读进度 + 重扫作业，对话历史保留]")
             continue
         if not q:
             continue
