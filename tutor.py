@@ -18,10 +18,15 @@ API_KEY = os.environ.get("DEEPSEEK_API_KEY")
 URL = "https://api.deepseek.com/chat/completions"
 MODEL = "deepseek-chat"
 
+import tutor_lesson as lesson_state
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HISTORY_FILE = os.path.join(BASE_DIR, "tutor_history.json")
 PROGRESS_FILE = os.path.join(BASE_DIR, "tutor_progress.md")
 LOG_FILE = os.path.join(BASE_DIR, "tutor_log.md")
+# 已喂过的作业文件索引：{abs_path: {"mtime": float, "lines": int}}
+# 下一轮只喂"首尾 + 行数变化"，避免全文稀释上下文
+HOMEWORK_SEEN_FILE = os.path.join(BASE_DIR, "tutor_homework_seen.json")
 
 # 作业目录（用户确认）：这里放的就是"能被教练看到"的东西
 HOMEWORK_DIR = r"C:\Users\34903\zuoye"
@@ -40,29 +45,43 @@ if not API_KEY:
     print("请先设置 DEEPSEEK_API_KEY")
     exit(1)
 
-PROGRESS_TEMPLATE = """# 学习进度（当前状态）
+PROGRESS_TEMPLATE = """# 学习进度（昇腾 AI Infra 主线）
 
-## 当前层次
-- （未开始）
+## 当前定点
+- **Phase 1（拿 offer，12/5 → 1/15）**：跑通一个昇腾小算子 + 一次 ONNX→OM 迁移，简历上要有东西
+- **Phase 2（入职跟上）**：补齐 CANN 全景，覆盖 JD 六条
+- 目标 JD：昇腾 NPU 实习（迁移 / 算子 / Profiler / 分布式 / 文档 / 排查）
+- 时间预算：考研期每周 5~8 小时
 
-## 已掌握
-- （暂无）
+## 学生画像
+- 2029 届考研，目标北大软微；不能挤掉考研复习
+- 蓝桥杯算法底子；工程 C++ 零基础
+- 有 GitHub 账号；可去北京实习
+- 有主见，理解力强；执行偏慢
 
-## 待巩固 / 易错点
-- （暂无）
+## C++ 内功：3 天清零
+- [ ] exercise_02_copy.cpp
+- [ ] 两道思考题
+- [ ] .gitignore
+- 逾期教师每日红线预警；清零后此档永久关闭
+
+## JD 六条 · 教学进度
+### 1. 迁移 · CANN 转换 · 量化
+### 2. Ascend C 算子 · 精度 · 性能
+### 3. Profiler / AOE · 访存/显存/融合
+### 4. 分布式 · 多卡通信
+### 5. CANN 版本 · 文档 · 测试用例
+### 6. 排查模型/算子问题
 
 ## 上次课
 - （未开始）
 
 ## 下次从
-- （等待第一次摸底）
-
-## 项目进度
-- （暂无）
+- 建议 `/lesson CANN 是什么` 或 `/lesson ATC 模型转换`
 
 ## 备注
-- 目标：2029 届校招，C++ 基础架构 / 高性能计算 / AI 推理
-- 时间预算：考研期每周 5~8 小时
+- 教学策略：先撞墙 → 观察 → 归纳 → 修 → 点评
+- 禁止：数据结构/刷题/操作系统
 """
 
 
@@ -87,15 +106,56 @@ def save_file(path, content):
 
 
 # ---------- 读"作业目录"，做成快照喂给教练 ----------
+def _load_homework_seen():
+    if not os.path.exists(HOMEWORK_SEEN_FILE):
+        return {}
+    try:
+        with open(HOMEWORK_SEEN_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_homework_seen(seen):
+    try:
+        with open(HOMEWORK_SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(seen, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _first_last_lines(body, head_n=200, tail_n=200):
+    lines = body.splitlines()
+    n = len(lines)
+    if n <= head_n + tail_n:
+        return "\n".join(lines)
+    return (
+        "\n".join(lines[:head_n])
+        + f"\n\n...（中间 {n - head_n - tail_n} 行省略）\n\n"
+        + "\n".join(lines[-tail_n:])
+    )
+
+
 def snapshot_homework():
-    """扫 HOMEWORK_DIR，把所有文本文件读进来拼成一段。返回 (快照文本, 文件数, 被截断数)。"""
+    """扫 HOMEWORK_DIR，喂给教练。
+
+    新文件（首见 / mtime 变）→ 全文（受 PER_FILE_CHAR_LIMIT 截断）；
+    已喂过且未变 → 只给一行标记，不给正文；
+    已喂过但行数变了 → 给"首 200 + 末 200 + 行数变化"，让教练知道改过但不必重看全文。
+
+    返回 (快照文本, 文件数, 被截断数)。
+    """
     if not os.path.isdir(HOMEWORK_DIR):
         return "", 0, 0
 
+    seen = _load_homework_seen()
+    new_seen = {}
     chunks = []
     count = 0
     truncated = 0
-    total = 0
     for cur, dirs, files in os.walk(HOMEWORK_DIR):
         dirs[:] = [d for d in dirs if not d.startswith(".") and d != "__pycache__"]
         for fn in sorted(files):
@@ -103,19 +163,41 @@ def snapshot_homework():
                 continue
             full = os.path.join(cur, fn)
             rel = os.path.relpath(full, HOMEWORK_DIR).replace("\\", "/")
+            try:
+                mtime = os.path.getmtime(full)
+            except OSError:
+                continue
             body = load_file(full)
             if not body.strip():
                 continue
             count += 1
-            if len(body) > PER_FILE_CHAR_LIMIT:
-                body = body[:PER_FILE_CHAR_LIMIT] + "\n\n...（文件过长，已截断）"
-                truncated += 1
-            # 总量兜底：None = 不设上限，全喂
-            if TOTAL_HOMEWORK_CHAR_LIMIT is not None and total + len(body) > TOTAL_HOMEWORK_CHAR_LIMIT:
-                chunks.append(f"\n\n【作业 {rel}】（因总量超限省略）")
+            line_count = len(body.splitlines())
+
+            prev = seen.get(full)
+            if prev and abs(prev.get("mtime", 0) - mtime) < 0.5:
+                # 未变：只给一行标记，不喂正文
+                chunks.append(f"\n\n【作业 {rel}】已喂过，未改动（{line_count} 行）。如需要可 <<<READ:{full}>>>")
+                new_seen[full] = prev
                 continue
-            total += len(body)
-            chunks.append(f"\n\n【作业 {rel}】\n```\n{body}\n```")
+
+            if prev:
+                # 变过：喂首尾 + 行数差
+                old_lines = prev.get("lines", 0)
+                diff_note = f"（上次 {old_lines} 行，现在 {line_count} 行，{'+' if line_count >= old_lines else ''}{line_count - old_lines}）"
+                body_view = _first_last_lines(body, 200, 200)
+                note = f"\n\n【作业 {rel}】已改动 {diff_note}：\n```\n{body_view}\n```"
+            else:
+                # 首次见：喂全文
+                body_view = body
+                if len(body_view) > PER_FILE_CHAR_LIMIT:
+                    body_view = body_view[:PER_FILE_CHAR_LIMIT] + "\n\n...（文件过长，已截断）"
+                    truncated += 1
+                note = f"\n\n【作业 {rel}】（新文件）\n```\n{body_view}\n```"
+
+            chunks.append(note)
+            new_seen[full] = {"mtime": mtime, "lines": line_count}
+
+    _save_homework_seen(new_seen)
     return "".join(chunks), count, truncated
 
 
@@ -300,7 +382,19 @@ def refresh_system(history):
     return history
 
 
-def ask(history, msg):
+def ask(history, msg, advance=False):
+    """发一轮。
+
+    advance=True：本轮是"继续/下一轮"信号，AI 回复之前先把 lesson stage +1，
+    让 system 里看到的是"我现在该讲第 N 轮"。这样即便中途退出重进，semantic 也不会乱。
+    """
+    if advance:
+        lesson, status = lesson_state.advance_lesson()
+        if status == "done" and lesson and lesson.get("finished"):
+            print(f"  [课已结束] {lesson['topic']}（已打印完毕）")
+        # 推进后刷新 system prompt（要把新的 stage 塞进去）
+        history = refresh_system_prompt(history)
+
     history.append({"role": "user", "content": msg})
 
     full_content = ""
@@ -316,7 +410,6 @@ def ask(history, msg):
             break
 
         rounds += 1
-        # 只在回复里还没有完整落盘标记时才请求续写（避免聊着聊着触发）
         more = "<<<MORE>>>" in content
         content = content.replace("<<<MORE>>>", "").rstrip()
         full_content = (full_content + "\n" + content) if full_content else content
@@ -331,22 +424,61 @@ def ask(history, msg):
         history.append({"role": "user",
                         "content": "继续，从上次结尾接着写，不要重复已写内容。"})
 
+    # AI 自定轮数：从回复里抽 [[LESSON_PLAN: ...]] 回写
+    lesson_before = lesson_state.load_lesson()
+    if lesson_before:
+        lesson_after = lesson_state.parse_lesson_plan(full_content)
+        if (not lesson_before.get("totalRounds") and lesson_after and
+                lesson_after.get("totalRounds")):
+            plan = lesson_after.get("plan", [])
+            print(f"  [课] {lesson_after['topic']}：共 {lesson_after['totalRounds']} 轮 · "
+                  + " → ".join(plan) if plan else "")
+
     clean, extra = parse_and_apply(full_content)
+    # 去掉 LESSON_PLAN 标记本身，别让它漏到学生眼前
+    import re as _re
+    clean = _re.sub(r"\[\[LESSON_PLAN:.*?\]\]", "", clean, flags=_re.DOTALL).strip()
     print(clean)
 
     if extra:
-        # 把主动读取的文件注入上下文，供下一轮提问用（作为 system 段落保持隔离）
         history.append({"role": "system", "content": "【本轮补读文件】" + extra})
 
+    return history
+
+
+def refresh_system_prompt(history):
+    """原地刷新 system prompt（读到 lesson 状态、作业快照、进度），保留对话历史。"""
+    if history and history[0].get("role") == "system":
+        history[0] = {"role": "system", "content": build_system_prompt()}
+    else:
+        history.insert(0, {"role": "system", "content": build_system_prompt()})
     return history
 
 
 def main():
     ensure_dir(HOMEWORK_DIR)
     history = new_history()
-    print("=== C++ 教练（读作业 · 落盘进度）===")
+    print("=== 昇腾 AI Infra 教练（跨轮上课 · 读作业 · 落盘进度）===")
     print(f"作业目录: {HOMEWORK_DIR}")
-    print("命令: /reset 重开(清历史) /hw 刷新作业(留历史) /sync 刷新作业+进度(留历史) /progress 看进度  exit 退出\n")
+    print("命令:")
+    print("  /lesson <主题>  开新课（AI 自定轮数 2~5，分轮讲）")
+    print("  /lesson         看当前课进度")
+    print("  /next           推进到下一轮（也可以直接说\"继续\"）")
+    print("  /done           结束当前课并更新进度")
+    print("  /cancel         放弃当前课（不记录）")
+    print("  /reset          重开（清历史，重读进度和作业）")
+    print("  /hw  /sync      刷新作业（/sync 连进度一起刷）")
+    print("  /progress       看学习进度")
+    print("  exit            退出\n")
+
+
+def _is_continue_signal(text):
+    """学生说\"继续/下一轮/go on\"时也应推进 stage（用户拍板 2B）。"""
+    t = text.strip().lower()
+    keys = ("继续", "下一轮", "接着", "往下", "go on", "next", "continue")
+    return any(t == k or t.startswith(k) for k in keys)
+
+
 
     while True:
         try:
@@ -374,7 +506,8 @@ def main():
             continue
 
         print("\n教练:")
-        history = ask(history, q)
+        is_cont = _is_continue_signal(q) and lesson_state.load_lesson() is not None
+        history = ask(history, q, advance=is_cont)
 
 
 def ensure_dir(p):
