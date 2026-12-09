@@ -20,6 +20,8 @@ MODEL = "deepseek-chat"
 
 import tutor_lesson as lesson_state
 
+import tutor_lesson as lesson_state
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HISTORY_FILE = os.path.join(BASE_DIR, "tutor_history.json")
 PROGRESS_FILE = os.path.join(BASE_DIR, "tutor_progress.md")
@@ -515,6 +517,13 @@ def ensure_dir(p):
         os.makedirs(p, exist_ok=True)
     except Exception:
         pass
+
+
+def _is_continue_signal(text):
+    """学生说"继续/下一轮/go on"时也应推进 stage。"""
+    t = text.strip().lower()
+    keys = ("继续", "下一轮", "接着", "往下", "go on", "next", "continue")
+    return any(t == k or t.startswith(k) for k in keys)
 
 
 if __name__ == "__main__":
